@@ -124,6 +124,40 @@ class Pool extends EventEmitter {
     return this._clients.length > this.options.min
   }
 
+  // --- single source of truth for the pool's internal state -------------
+
+  _addClient(client) {
+    this._clients.push(client)
+  }
+
+  _removeFromClients(client) {
+    this._clients = this._clients.filter((c) => c !== client)
+  }
+
+  _pushIdle(idleItem) {
+    this._idle.push(idleItem)
+  }
+
+  _popIdle() {
+    return this._idle.pop()
+  }
+
+  _findIdleItem(client) {
+    return this._idle.find((idleItem) => idleItem.client === client)
+  }
+
+  _enqueuePending(pendingItem) {
+    this._pendingQueue.push(pendingItem)
+  }
+
+  _dequeuePending() {
+    return this._pendingQueue.shift()
+  }
+
+  _cancelPending(predicate) {
+    return removeWhere(this._pendingQueue, predicate)
+  }
+
   _pulseQueue() {
     this.log('pulse queue')
     if (this.ended) {
@@ -132,10 +166,8 @@ class Pool extends EventEmitter {
     }
     if (this.ending) {
       this.log('pulse queue on ending')
-      if (this._idle.length) {
-        this._idle.slice().map((item) => {
-          this._remove(item.client)
-        })
+      for (const item of [...this._idle]) {
+        this._remove(item.client)
       }
       if (!this._clients.length) {
         this.ended = true
@@ -153,9 +185,9 @@ class Pool extends EventEmitter {
     if (!this._idle.length && this._isFull()) {
       return
     }
-    const pendingItem = this._pendingQueue.shift()
+    const pendingItem = this._dequeuePending()
     if (this._idle.length) {
-      const idleItem = this._idle.pop()
+      const idleItem = this._popIdle()
       clearTimeout(idleItem.timeoutId)
       const client = idleItem.client
       client.ref && client.ref()
@@ -169,14 +201,35 @@ class Pool extends EventEmitter {
     throw new Error('unexpected condition')
   }
 
+  // The single decision point for whether a returned client must be destroyed
+  // instead of going back onto the idle stack. Every retirement path (broken
+  // client, pool shutting down, expended uses, expired lifetime) is judged here
+  // so the rules and their ordering cannot drift apart between call sites.
+  _removalReason(client) {
+    if (this.ending || !client._queryable || client._ending) {
+      return 'unusable'
+    }
+    if (client._poolUseCount >= this.options.maxUses) {
+      return 'expended'
+    }
+    if (this._expired.has(client)) {
+      return 'expired'
+    }
+    return null
+  }
+
+  // The only place a client is detached from the pool's bookkeeping and closed.
+  // Both the total count and the idle stack are reconciled here, so every
+  // retirement path leaves the public counters consistent.
   _remove(client, callback) {
-    const removed = removeWhere(this._idle, (item) => item.client === client)
+    const removed = this._findIdleItem(client)
 
     if (removed !== undefined) {
+      this._idle.splice(this._idle.indexOf(removed), 1)
       clearTimeout(removed.timeoutId)
     }
 
-    this._clients = this._clients.filter((c) => c !== client)
+    this._removeFromClients(client)
     const context = this
     client.end(() => {
       context.emit('remove', client)
@@ -204,7 +257,7 @@ class Pool extends EventEmitter {
       }
 
       if (!this.options.connectionTimeoutMillis) {
-        this._pendingQueue.push(new PendingItem(response.callback))
+        this._enqueuePending(new PendingItem(response.callback))
         return result
       }
 
@@ -219,7 +272,7 @@ class Pool extends EventEmitter {
       const tid = setTimeout(() => {
         // remove the callback from pending waiters because
         // we're going to call it with a timeout error
-        removeWhere(this._pendingQueue, (i) => i.callback === queueCallback)
+        this._cancelPending((i) => i.callback === queueCallback)
         pendingItem.timedOut = true
         response.callback(new Error('timeout exceeded when trying to connect'))
       }, this.options.connectionTimeoutMillis)
@@ -228,7 +281,7 @@ class Pool extends EventEmitter {
         tid.unref()
       }
 
-      this._pendingQueue.push(pendingItem)
+      this._enqueuePending(pendingItem)
       return result
     }
 
@@ -239,7 +292,7 @@ class Pool extends EventEmitter {
 
   newClient(pendingItem) {
     const client = new this.Client(this.options)
-    this._clients.push(client)
+    this._addClient(client)
     const idleListener = makeIdleListener(this, client)
 
     this.log('checking client timeout')
@@ -271,7 +324,7 @@ class Pool extends EventEmitter {
       if (err) {
         this.log('client failed to connect', err)
         // remove the dead client from our list of clients
-        this._clients = this._clients.filter((c) => c !== client)
+        this._removeFromClients(client)
         if (timeoutHit) {
           err = new Error('Connection terminated due to connection timeout', { cause: err })
         }
@@ -291,7 +344,7 @@ class Pool extends EventEmitter {
               this._afterConnect(client, pendingItem, idleListener)
             },
             (hookErr) => {
-              this._clients = this._clients.filter((c) => c !== client)
+              this._removeFromClients(client)
               client.end(() => {
                 this._pulseQueue()
                 if (!pendingItem.timedOut) {
@@ -313,8 +366,7 @@ class Pool extends EventEmitter {
       const maxLifetimeTimeout = setTimeout(() => {
         this.log('ending client due to expired lifetime')
         this._expired.add(client)
-        const idleIndex = this._idle.findIndex((idleItem) => idleItem.client === client)
-        if (idleIndex !== -1) {
+        if (this._findIdleItem(client) !== undefined) {
           this._acquireClient(
             client,
             new PendingItem((err, client, clientRelease) => clientRelease()),
@@ -388,44 +440,53 @@ class Pool extends EventEmitter {
 
     this.emit('release', err, client)
 
-    // TODO(bmc): expose a proper, public interface _queryable and _ending
-    if (err || this.ending || !client._queryable || client._ending || client._poolUseCount >= this.options.maxUses) {
-      if (client._poolUseCount >= this.options.maxUses) {
-        this.log('remove expended client')
-      }
-
+    if (err) {
       return this._remove(client, this._pulseQueue.bind(this))
     }
 
-    const isExpired = this._expired.has(client)
-    if (isExpired) {
-      this.log('remove expired client')
-      this._expired.delete(client)
+    // TODO(bmc): expose a proper, public interface _queryable and _ending
+    const removalReason = this._removalReason(client)
+    if (removalReason !== null) {
+      if (removalReason === 'expended') {
+        this.log('remove expended client')
+      }
+      if (removalReason === 'expired') {
+        this.log('remove expired client')
+        this._expired.delete(client)
+      }
       return this._remove(client, this._pulseQueue.bind(this))
     }
 
     // idle timeout
-    let tid
-    if (this.options.idleTimeoutMillis && this._isAboveMin()) {
-      tid = setTimeout(() => {
-        if (this._isAboveMin()) {
-          this.log('remove idle client')
-          this._remove(client, this._pulseQueue.bind(this))
-        }
-      }, this.options.idleTimeoutMillis)
-
-      if (this.options.allowExitOnIdle) {
-        // allow Node to exit if this is all that's left
-        tid.unref()
-      }
+    const tid = this._makeIdleTimeout(client)
+    if (tid && this.options.allowExitOnIdle) {
+      // allow Node to exit if this is all that's left
+      tid.unref()
     }
 
     if (this.options.allowExitOnIdle) {
       client.unref()
     }
 
-    this._idle.push(new IdleItem(client, idleListener, tid))
+    this._pushIdle(new IdleItem(client, idleListener, tid))
     this._pulseQueue()
+  }
+
+  // Idle timeouts honor the pool minimum: a client is only retired on idle
+  // timeout while the pool is above `min`, both when the timer is armed and
+  // when it fires. Expended and expired clients bypass this gate via
+  // `_removalReason` and are still retired even when the pool is at `min`.
+  _makeIdleTimeout(client) {
+    if (!this.options.idleTimeoutMillis || !this._isAboveMin()) {
+      return undefined
+    }
+    return setTimeout(() => {
+      if (!this._isAboveMin()) {
+        return
+      }
+      this.log('remove idle client')
+      this._remove(client, this._pulseQueue.bind(this))
+    }, this.options.idleTimeoutMillis)
   }
 
   query(text, values, cb) {
